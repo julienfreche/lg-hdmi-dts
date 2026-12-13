@@ -56,7 +56,10 @@ TV's kernel, in step with LG's own type readers. It keeps this project's three p
 a C1 03.53.45 with an eARC receiver it picks the route per stream: DTS-HD MA and DTS:X played losslessly as HBR, plain DTS
 with the compressed label, and Dolby and PCM were untouched (TV run 2026-12-08). It also
 covers two failures seen with the HDMI route: libumi switching the eARC output to mixing (`mo 1`) about 1.5 s into a
-DTS-HD stream, and a DTS-HD start landing inside the ahdmi deferral window. It is loaded by hand for now
-(`kmod/dts_route/tv/dts_route_tv.sh`); see its [design notes](kmod/dts_route/docs/DESIGN.md).
+DTS-HD stream, and a DTS-HD start landing inside the ahdmi deferral window. Since 2026-12-12 it also holds the
+receiver's burst detector through fake IEC 61937 preambles inside the audio data (which cut the sound in DTS-HD,
+AC-3 and PCM on the stock driver) and restarts a DTS-HD route that stalled after a pause. It is set up with
+`kmod/dts_route/tv/dts_route_tv.sh`, by hand or at every boot (`boot install`, with a crash guard); see its
+[design notes](kmod/dts_route/docs/DESIGN.md).
 
 Run the offline checks with `python3 -B tools/test.py`. See [RESEARCH.md](RESEARCH.md) for what the prototype proved and the remaining acceptance tests.

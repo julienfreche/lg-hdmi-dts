@@ -28,7 +28,7 @@ the kmsg watcher for DTS.
   (`port=3`; set `port` for another input).
 - Neither `earc_hold.ko` nor `earc_route.ko` loaded: they use the same sites, and dts_route refuses to load next to them.
 
-## Install and use (manual, until the boot integration exists)
+## Install and use
 
 On a Mac or Linux machine with clang: `make -C kmod` (or `sh kmod/build.sh --no-check`; the output goes to `build/`).
 Then copy to the TV:
@@ -36,7 +36,7 @@ Then copy to the TV:
 ```sh
 ssh root@TV mkdir -p /tmp/dts_route/tv
 scp -O build/dts_route.ko root@TV:/tmp/dts_route/
-scp -O tv/dts_route_tv.sh tv/patches_only.py root@TV:/tmp/dts_route/tv/
+scp -O tv/dts_route_tv.sh tv/dts_route_boot.sh tv/patches_only.py root@TV:/tmp/dts_route/tv/
 ```
 
 On the TV (H = `sh /tmp/dts_route/tv/dts_route_tv.sh`):
@@ -44,16 +44,24 @@ On the TV (H = `sh /tmp/dts_route/tv/dts_route_tv.sh`):
 | Step | Command | What it does |
 |---|---|---|
 | once | `H prep`, then `reboot`, then copy again (`/tmp` is RAM) | lg-hdmi-dts's service off and its boot start disabled, so its watcher does not run |
-| each boot | `H start` | lg-hdmi-dts's patches **without** its watcher (a transient unit), then `insmod dts_route.ko dry=1` (checks only), then `insmod` (armed, `enabled=0`) |
+| each boot (manual) | `H start` | lg-hdmi-dts's patches **without** its watcher (a transient unit), then `insmod dts_route.ko dry=1` (checks only), then `insmod` (armed, `enabled=0`) |
 | | `H on` | `enabled=1`: DTS-HD and plain DTS, chosen per stream |
 | | `H status` | parameters, `route` (0 none, 1 DTS-HD, 2 core), start counters, the last dmesg lines |
 | | `H on hd` | DTS-HD only (plain DTS is left alone) |
 | | `H off` | `enabled=0`: every hook passes through |
-| back to stock | `H undo`, then `reboot` | lg-hdmi-dts re-enabled; the module is gone after the reboot (it cannot be unloaded) |
+| at every boot | `H boot install`, then `reboot` | copies the module and `tv/` to `/var/lib/webosbrew/dts_route` and adds the Homebrew hook `init.d/36-dts-route`, which runs `tv/dts_route_boot.sh` at each boot (below) |
+| | `H boot off` / `H boot on` / `H boot status` | stop / allow the boot start (file `disabled`), show the crash guard and the boot log |
+| back to stock | `H undo`, then `reboot` | boot hook removed, lg-hdmi-dts re-enabled; the module is gone after the reboot (it cannot be unloaded) |
+
+`tv/dts_route_boot.sh` does what `start` + `on` do, with a crash guard: before arming the hooks and before enabling the
+route it marks the stage as pending; two boots in a row that do not get past a stage write `disabled` and the TV boots
+stock from then on. A stage that fails cleanly (dry run refused, `earc_hold` loaded) disables at once. It also sets
+the defaults that were tested on the TV (overridable from the environment): `fp_hold_ms=150 fp_all=1 fp_pcm=1 rec=2`.
+Log: `/var/lib/webosbrew/dts_route/boot.log`.
 
 ## What it does
 
-Five BRK hooks, all inert unless `enabled=1` (details and evidence: [docs/DESIGN.md](docs/DESIGN.md)):
+Seven BRK hooks, all inert unless `enabled=1` (details and evidence: [docs/DESIGN.md](docs/DESIGN.md)):
 
 | Hook | Site | Action |
 |---|---|---|
@@ -62,9 +70,23 @@ Five BRK hooks, all inert unless `enabled=1` (details and evidence: [docs/DESIGN
 | B1 | `sndout_earc_output_type+0` | DTS-HD: libumi's `ct 1 mo 1` (PCM, mixing) becomes `ct 6 mo 0`, so the bypass stays; core: ct 1 → 2 |
 | C1 | `MIXED_IP_AUDIO_SetEarcOutputFormat+0` | core: eARC label compressed (CS 06) |
 | E1 | `AUDIO_SetIecOutEncodedType+0` | experiment, off by default |
+| F1 | `HDMI21_HAL_Rx_Check_CSDIrq+0x160` | the HDMI receiver's burst-detector reading in its IRQ handler: held through a fake IEC 61937 preamble (`fp_*`) |
+| F2 | `HDMI21_HAL_Rx_Get_AudioType+0xa4` | the same reading in the driver's 30 ms poll, for both detectors (TOP and audio path) |
 
 A kernel thread sends lg-hdmi-dts's two DSP commands (HDMI_IN unblock, INCTRL start) through the `/proc/aaudio` cmd
-files at each DTS-HD start. TrueHD, Dolby Digital (+), MAT and PCM are never translated.
+files at each DTS-HD start, and (with `rec`) restarts the TV's input stage when a DTS-HD route stalled. TrueHD,
+Dolby Digital (+), MAT and PCM are never translated.
+
+**Fake preambles (F1 / F2).** The C1's HDMI receiver takes the IEC 61937 sync words `F872 4E1F` anywhere in the
+stream as the start of a new burst, without checking Pd, the burst period or a zero prefix. Audio data can contain
+that pattern: in DTS-HD it cuts the sound for ~0.75 s (the driver mutes and re-qualifies), in AC-3 / DTS core every
+such match does, and in PCM a match followed by a valid Pc can switch the input to "compressed" until the next match.
+`fp_all` holds the last good reading of a compressed format through a short change (`fp_hold_ms`), `fp_pcm` ignores
+the detector while the source's channel status says linear PCM. Details: [docs/DESIGN.md](docs/DESIGN.md) section 8.
+
+**Stalled route (R).** If the source stops the HBR stream without a format change (Kodi closing its sink after a long
+pause, or "keep audio device alive: Always" during a pause), the TV's input stage stops and does not restart when the
+same format comes back: no sound until stop. `rec=2` restarts it as soon as data is back. Section 9.
 
 ## Parameters (`/sys/module/dts_route/parameters/`)
 
@@ -77,13 +99,19 @@ files at each DTS-HD start. TrueHD, Dolby Digital (+), MAT and PCM are never tra
 | `hd_lead_ms` | 450 | the lead after PCM (0 = off) |
 | `b1_mo0` / `b1_hd_ct` | 1 / 6 | B1's DTS-HD rewrite |
 | `fresh_ms` | 2000 | B1 / C1 act only this long after the newest DTS reading |
-| `hd_hold_ms` / `e1_type` | 0 / 0 | experiments; keep 0 |
+| `core_lead_ms` | 450 | the same lead for plain DTS after PCM (0 = off) |
+| `fp_hold_ms` | 0 (boot: 150) | F1 / F2 hold time; 150 covers a MAT burst period |
+| `fp_all` | 0 (boot: 1) | hold for every compressed format, with or without the DTS route (0 = DTS-HD route only) |
+| `fp_pcm` | 0 (boot: 1) | ignore the burst detector while channel status says linear PCM |
+| `rec` | 0 (boot: 2) | stalled DTS-HD route: 1 log only, 2 restart the input stage, 3 also bounce the route |
+| `rec_ms` / `rec_bounce_ms` / `rec_max` | 500 / 500 / 5 | stall time before acting / bounce length / actions in a row before giving up |
+| `hd_mask_ms` / `hd_hold_ms` / `e1_type` | 0 / 0 / 0 | experiments; keep 0 |
 | `hold` | 0 | for an external Dolby-start helper: ignore libumi's st 2 / ct 1 writes (works with `enabled=0`) |
 | `hz` / `debug` | 192000 / 1 | INCTRL rate; 0 quiet, 1 transitions, 2 every translated reading |
 
 Read-only: `armed`, `worker`, `route`, `hd_starts`, `core_starts`, `hd_active`, `core_active`, `last_type`, `last_fs`,
 and counters (`translations`, `b1_rewrites`, `c1_rewrites`, `leads`, `unblocks`, `starts`, `w_*`, `stale_drops`,
-`b1_stale`, …). dmesg prefix `dts_route:`.
+`b1_stale`, `fp_*`, `f1_hits`, `f2_hits`, `rec_*`, …). dmesg prefix `dts_route:`.
 
 ## Safety
 
@@ -103,8 +131,9 @@ sh kmod/build.sh                   # + offline checks into build/verify.txt; nee
 ```
 
 The offline checks compare the module against your own C1 03.53.45 captures in `$LGDTS` (default `~/.cache/lg-c1-dts`):
-`kdump/kallsyms.txt` (live `/proc/kallsyms`), `kdump/aud_a60000.bin` (kernel text from `0xffffffc000a60000`) and
-`stockko/btmtk_usb.ko`. These are LG's files and are not distributed here. They check: vermagic, module struct layout,
+`kdump/kallsyms.txt` (live `/proc/kallsyms`), `kdump/aud_a60000.bin` (kernel text from `0xffffffc000a60000`),
+`kdump/rx_7c0000.bin` (the HDMI receiver driver, `0xffffffc0007c0000..0x812000`: on the TV,
+`dd if=/dev/mem bs=4096 skip=1984 count=82`) and `stockko/btmtk_usb.ko`. These are LG's files and are not distributed here. They check: vermagic, module struct layout,
 relocation types, that every import is exported, function sizes and shapes, and the hook words.
 
 ## Credits and licence

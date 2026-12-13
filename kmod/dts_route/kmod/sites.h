@@ -7,7 +7,8 @@
  * exactly `instructions` long (kallsyms size up to the next symbol) and have `shape`
  * (shape.h). The kernel's own break-hook / text-patch functions and earc_route's hooked
  * functions use the shapes earc_route (b79610b) measured on the C1; the shapes of the four
- * functions dts_route hooks were measured by check.c on kdump/aud_a60000.bin. The five
+ * functions dts_route hooks were measured by check.c on kdump/aud_a60000.bin, those of the two HDMI receiver
+ * functions (F1 / F2, docs/DESIGN.md section 8) on kdump/rx_7c0000.bin. The five
  * earc_route functions are not hooked here: they are checked so that a loaded earc_route /
  * earc_hold (BRK or branch in them) makes dts_route refuse. */
 #ifndef DTS_ROUTE_SITES_H
@@ -27,7 +28,9 @@
     X(_AUDIO_SetSRCFormat, 64, 0x126d7054) \
     X(sndout_connect_output, 246, 0x5f1b9283) \
     X(_AUDIO_ConnectOutput_FindOutCtrlModule, 290, 0x6d51cac6) \
-    X(_AUDIO_ConnectOutput_FindOutModule, 352, 0x47d00ffc)
+    X(_AUDIO_ConnectOutput_FindOutModule, 352, 0x47d00ffc) \
+    X(HDMI21_HAL_Rx_Check_CSDIrq, 354, 0xa3965c16) \
+    X(HDMI21_HAL_Rx_Get_AudioType, 862, 0xcf961bc5)
 
 #define DR_ENUM(name, count, shape) EF_##name,
 enum { DR_FUNCTIONS(DR_ENUM) EF_COUNT };
@@ -44,8 +47,8 @@ static const struct dr_function {
 
 /* Hooks: BRK at function + offset, where the stock word must be `word`; `va` is the address on
  * 03.53.45 (kallsyms), pinned as an extra check. The replaced word runs from a resume slot in
- * module text, so it must not be PC-relative (all four are plain loads / stores / sub sp). */
-enum { HOOK_A1, HOOK_A2, HOOK_B1, HOOK_C1, HOOK_E1, HOOK_COUNT };
+ * module text, so it must not be PC-relative (plain loads / stores / sub sp / and). */
+enum { HOOK_A1, HOOK_A2, HOOK_B1, HOOK_C1, HOOK_E1, HOOK_F1, HOOK_F2, HOOK_COUNT };
 static const struct dr_hook {
     const char *tag;
     u32 function, offset, word;
@@ -64,6 +67,13 @@ static const struct dr_hook {
     /* stp x29,x30,[sp,#-0x30]!: w0 = IEC output (3 = eARC), w1 = encoded type (0..7), stored for output 3 at +0x44.
      * TV 2026-12-05: TrueHD keeps 5 and DTS-HD passes raw with 5; B1's ct 6 made the TV set 6 (MAT re-pack) */
     [HOOK_E1] = {"E1", EF_AUDIO_SetIecOutEncodedType, 0, 0xa9bd7bfdU, 0xffffffc000b172c0UL},
+    /* and w25,w0,#0x80: Check_CSDIrq (Top IRQ bit 11, the burst detector's change interrupt) has just read TOP 0x70
+     * into w23 and TOP 0x88 into w0 = w24; x20 = the port's handler. It goes on to compare them with the saved
+     * pair (+0xe40 / +0xe44) and, on a change, mutes and re-qualifies the audio */
+    [HOOK_F1] = {"F1", EF_HDMI21_HAL_Rx_Check_CSDIrq, 0x160, 0x12190019U, 0xffffffc0007f26a0UL},
+    /* ldrb w2,[x19,#0xea6]: Get_AudioType has just read TOP 0x70 into w25 and TOP 0x88 into w0 = w26; x19 = the
+     * port's handler; with the HBR flag (+0xea6) it classifies these two into the LX_HDMI_AUDIO type */
+    [HOOK_F2] = {"F2", EF_HDMI21_HAL_Rx_Get_AudioType, 0xa4, 0x397a9a62U, 0xffffffc0007ee74cUL},
 };
 
 /* Every other name the module resolves with kallsyms_lookup_name at load. */

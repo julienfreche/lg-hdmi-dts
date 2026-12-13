@@ -148,7 +148,94 @@ Interactions (host-tested; the core start itself is V from s4):
 Known cost: the transient AC-3 reading at a plain DTS start makes the receiver start AC-3 first (~3 s to DTS on the
 test receiver). A1 cannot tell it from real AC-3.
 
-## 7. Status and open points
+## 7. Start at boot (2026-12-07)
+
+`dts_route_tv.sh boot install` copies the module and `tv/` to `/var/lib/webosbrew/dts_route` and writes the Homebrew
+hook `init.d/36-dts-route`, which starts `tv/dts_route_boot.sh` in the background at every boot. The script runs the
+steps of `start` and `on`: lg-hdmi-dts's patches without its watcher (a transient unit whose `ExecStopPost` puts the
+stock audio files back), the dry run, `insmod` (armed, `enabled=0`), an optional Dolby start helper (`tv/earc_early.sh`
+if present), a wait for the patches, then the defaults below and `enabled=1`. Any failure before `enabled=1` leaves
+the TV stock.
+
+Crash guard: before each risky stage (arming the BRK hooks, enabling the route) the script writes `state/pending` and
+syncs, and removes it once the stage has run 120 s. A boot that finds `state/pending` counts a failed boot; two in a
+row write `disabled` and the TV boots stock until `boot on`. A stage that fails cleanly (dry run refused, `armed != 1`,
+`earc_hold` loaded) writes `disabled` at once. Kill switch: the file `disabled`. Log: `boot.log` (64 KB, rotated).
+
+Defaults set at boot (module defaults are all 0, so an older boot script or a manual `start` keeps the old
+behaviour): `fp_hold_ms=150 fp_all=1 fp_pcm=1` (section 8) and `rec=2` (section 9); `FP_HOLD_MS`, `FP_ALL`, `FP_PCM`,
+`REC` in the environment override them.
+
+## 8. Fake IEC 61937 preambles (F1 / F2, 2026-12-12)
+
+**Symptom.** One DTS-HD MA title (Mamma Mia!, 38:53.5) lost its sound for ~0.75 s at the same point on every play.
+The TV logged `High Bit Rate Audio stop`, `Audio type change(6 -> 2)` and an `earc: underflow`; the route ended and
+started again half a second later.
+
+**Cause.** The payload of one burst holds the bytes `F8 72 4E 1F` (Pa Pb) at a position the receiver's burst detector
+reads as the start of a new burst: in HBR, on a 16-bit word index that is a multiple of 8 from the burst start. The
+next two words became its Pc (`0x4978`, not DTS-HD). The detector has no zero prefix check, no Pd check and no
+burst-period check. The driver trusts it: on any change of channel-status byte 0 or Pc it mutes the link itself
+(`Set_AudioMuteControl`), reports NO_AUDIO and re-qualifies for ~29 polls of 30 ms. Nothing upstream is wrong: IEC
+61937 leaves false-sync rejection to the receiver, and players (Kodi, FFmpeg's spdif muxer) do not escape the
+pattern. In that film it happens once; a scan of 44 TrueHD titles found 16 such patterns, none of which
+lands on a triggering position with timing-based MAT packing.
+
+**Where the driver reads the detector.** TOP 0x70 (channel-status byte 0) and TOP 0x88 (Pc) are read in two places:
+`HDMI21_HAL_Rx_Check_CSDIrq` (Top IRQ bit 11, hard-IRQ context) and `HDMI21_HAL_Rx_Get_AudioType` (main thread, every
+30 ms), which also reads the audio-path block's own pair (registers 0x1a00 / 0x1a04 / 0x1a18) for non-HBR streams.
+F1 sits at `Check_CSDIrq+0x160`, F2 at `Get_AudioType+0xa4`, both right after the reads and before any decision.
+The kernel text was read through `/dev/mem` (PA = VA - `0xffffffc000000000`); `build.sh` checks both hook words and
+function shapes against `kdump/rx_7c0000.bin`.
+
+**Rules.** Per detector (TOP and audio path), only on `port`:
+- `fp_hold_ms` alone (the first version): while the DTS-HD route is up, a reading that is not DTS-HD is replaced by
+  the last DTS-HD reading for at most `fp_hold_ms`.
+- `fp_all=1`: the same for every compressed format, without the route. Once a real format's Pc has been read (AC-3,
+  E-AC-3, MPEG / AAC, DTS types I-III, DTS-HD, MAT), a Pc that differs while byte 0 keeps its non-PCM bit is replaced
+  by it for at most `fp_hold_ms`; the detector going back to that Pc ends the hold, a change that lasts longer passes
+  (a real format change, 150-180 ms late). A change of byte 0's non-PCM bit always passes at once, so a stop, a
+  start or a menu in PCM is never delayed. 150 ms covers the longest real burst period (MAT, 80 ms) plus two polls.
+- `fp_pcm=1`: while byte 0 says linear PCM, Pc reads 0. In PCM a match latches a Pc until the next match (tens of
+  seconds), so no time limit can help; the channel status comes from the source and samples cannot change it. What it
+  gives up: a source that sends a compressed stream while its channel status says PCM (a DTS CD played by a player
+  that does not know it) is treated as PCM on that input.
+
+**TV results** (03.53.45, 2026-12-12; test clips with the pattern planted at every grid phase):
+
+| Stream | Without | `fp_all=1 fp_pcm=1 fp_hold_ms=150` |
+|---|---|---|
+| DTS-HD MA (the film) | cut, route restarted | one hold of 6 ms, no type change, no underflow |
+| AC-3 5.1, 8 plants | every plant cut (`3 -> 4 -> 3`, underflow): the audio-path detector has no 8-word grid | 8 holds of 26 ms, no cut |
+| PCM 2 ch, plant + AC-3 Pc | `2 -> 1003` (unknown AC-3), muted to the end of the clip | no type change |
+| PCM 8 ch, 8 plants | 5 cuts (`Pc abnormal` mutes, switches to unknown AC-3 and back) | no type change |
+| DTS-HD -> TrueHD, AC-3 -> DTS-HD (direct) | | pass after 150 ms |
+| PCM <-> compressed, stop, seek, pause | | as before |
+
+## 9. Stalled DTS-HD route (R, 2026-12-12)
+
+**Symptom.** After a pause of a DTS-HD title, no sound on resume until stop. Two ways to get there with Kodi: "keep
+audio device alive" set to Always (Kodi sends ~0.6 s of silence, then nothing, with the sink kept open), or a timed
+keep-alive that runs out (Kodi closes the sink and reopens it on resume). The TV logs `earc: underflow` every 2 s
+from that moment on.
+
+**Cause.** When the HBR stream stops, the burst detector keeps its last reading, so the driver sees no change and the
+route stays up. The input stage behind it stops: `/proc/aaudio/module/HDMI_IN_0/status` shows ES data type 17 -> 0
+and `INCTRL_11` Module State 2 -> 3. On resume the stream comes back in the same format: HDMI_IN_0 shows type 17 at
+once, but nothing restarts INCTRL_11.
+
+**Rule.** The worker polls both status files every 250 ms while the DTS-HD route is up and its start is done.
+`rec=1` logs a stall (`R: INCTRL_11 stopped …`, `R: HDMI_IN_0 ES data back …`). `rec=2` sends the worker's INCTRL
+start again (the same rounds as at a route start) once INCTRL_11 has been stopped for `rec_ms` and ES data is back.
+`rec=3` also reports DTS-HD as NO_AUDIO for `rec_bounce_ms`, so userspace restarts the whole route. After `rec_max`
+actions without INCTRL_11 running in between, R gives up until the next route.
+
+**TV results** (2026-12-12): with `rec=2`, a 6 s pause with Always and a 75 s pause with a 1-minute keep-alive
+(sink closed and reopened) both came back 0.7-0.8 s after the resume (`R: INCTRL_11 runs again`), with no underflow
+after it. Normal play, seeks, a short pause and direct format changes showed no `R:` action. `rec=3` was not needed.
+With Kodi, a timed keep-alive (any length) avoids the stall during the pause in the first place.
+
+## 10. Status and open points
 
 - **TV run, 2026-12-08** (OLED55C1PUB, 03.53.45, the per-stream defaults of section 6, `enabled=1` by hand):
   - DTS-HD MA 5.1 and DTS:X 7.1 (two films, starts from the menu, cold starts mid-film, seeks) were reported as
@@ -161,4 +248,8 @@ test receiver). A1 cannot tell it from real AC-3.
   - `undo` + reboot gave back the previous setup.
 - Tested on one TV, one firmware and one receiver. Other receivers, and other C1 firmware (the load refuses), are open.
 - Open: section 5.6 (plain DTS straight after TrueHD); DTS-HD HRA (203, `hra=1`, untested); 44.1 kHz DTS.
-- Not done here: loading at boot. That belongs in lg-hdmi-dts's boot hook, in place of its watcher.
+- Start at boot: section 7, in this repository (a Homebrew hook of its own). Folding it into lg-hdmi-dts's boot hook,
+  in place of its watcher, is open.
+- 2026-12-12: sections 8 and 9 tested on the TV; the boot script turns both on.
+- Open: a TrueHD stream whose pattern really triggers (none found in the scanned titles); `fp_pcm` and sources that
+  send compressed audio labelled as PCM.

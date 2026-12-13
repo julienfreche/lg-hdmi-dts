@@ -1,9 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # dts_route_tv.sh: run dts_route.ko on the LG C1 (root, busybox sh). See README.md.
-# Layout on the TV (README.md, "Install"): $DR/dts_route.ko and $DR/tv/{dts_route_tv.sh,patches_only.py}, DR=/tmp/dts_route.
-# Optional: $DR/tv/earc_early.sh, a Dolby start helper that drives the module's `hold` (not part of this repository);
-# it is started when present. An earc_hold.ko or 35-earc-early boot hook from that helper is handled by prep / undo.
+# Run from the copied directory (scp -O -r dts_route root@TV:/tmp/) or, once boot-installed, from
+# /var/lib/webosbrew/dts_route/tv/. tv/earc_early.sh (Dolby start helper, drives the module's `hold`) is started
+# when present; an earc_hold.ko or 35-earc-early boot hook from an older setup is handled by prep / undo.
 #
 #   prep     before the reboot: lg-hdmi-dts's service off (stock files back, its boot start disabled) and a
 #            35-earc-early boot hook (if any) moved aside, so the next boot loads neither earc_hold.ko nor the watcher
@@ -15,10 +15,16 @@
 #   on core [es]     the old spellings: `on core es` = `on`; `on core` = core with the PCM label (es_label=0)
 #   off      enabled=0 (every hook passes through; hold, if used, stays with earc_early)
 #   status   module parameters, units, mounts, watchers, last dmesg lines
-#   undo     enabled=0, patches-only unit stopped (stock files), 35-earc-early hook back (if moved), lg-hdmi-dts
-#            re-enabled; then reboot: dts_route.ko cannot be unloaded (no rmmod by design)
-# Nothing here writes outside /run, /tmp and the two hook moves; every step can be undone with `undo` + reboot.
-DR=${DR:-/tmp/dts_route}
+#   undo     enabled=0, patches-only unit stopped (stock files), boot hook removed, 35-earc-early hook back (if moved),
+#            lg-hdmi-dts re-enabled; then reboot: dts_route.ko cannot be unloaded (no rmmod by design)
+#   boot install   (after prep) copy the module and tv/ to /var/lib/webosbrew/dts_route and add the Homebrew boot hook
+#            init.d/36-dts-route: every boot runs tv/dts_route_boot.sh (crash guard, stock fallback; docs/DESIGN.md)
+#   boot on | off  allow / stop the start at the next boots (off = the file `disabled`; this boot is not changed: use off)
+#   boot status    hook, disabled reason, crash-guard state, last lines of the boot log
+#   boot remove    hook and files removed (the running module stays until reboot; use undo for the whole setup)
+# Writes outside /run and /tmp only for the hook moves and the boot install; `undo` + reboot undoes all of it.
+DR=${DR:-$(cd "$(dirname "$0")/.." && pwd)}
+HOOK36=/var/lib/webosbrew/init.d/36-dts-route
 WB=/var/lib/webosbrew
 LGD=$WB/lg-hdmi-dts
 HOOK35=$WB/init.d/35-earc-early
@@ -27,6 +33,7 @@ UNIT=dts-route-patches.service
 UNIT_PATH=/run/systemd/system/$UNIT
 PLOG=/tmp/dts_route_patches.log
 P=/sys/module/dts_route/parameters
+BD=$WB/dts_route
 say() { echo "dts_route_tv: $*"; }
 die() { echo "dts_route_tv: ERROR: $*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || die "run as root on the TV"
@@ -93,7 +100,33 @@ status)
     say "hooks: 35-earc-early $( [ -f $HOOK35 ] && echo on || echo off ); lg-hdmi-dts boot $( [ -f $LGD/disabled ] && echo disabled || echo enabled )"
     say "eARC output type (numid 85): $(amixer -c0 cget numid=85 2>/dev/null | sed -n 's/^  : values=//p')"
     [ -d $P ] && say "route $(cat $P/route) (0 none, 1 DTS-HD, 2 core); starts: DTS-HD $(cat $P/hd_starts), core $(cat $P/core_starts); last reading type $(cat $P/last_type) Fs $(cat $P/last_fs)"
+    say "boot start: hook $( [ -f $HOOK36 ] && echo present || echo absent ); $( [ -f $BD/disabled ] && echo "disabled ($(cat $BD/disabled))" || echo allowed ); failed boots $(cat $BD/state/fails 2>/dev/null || echo 0)$( [ -f $BD/state/pending ] && echo ", stage running: $(cat $BD/state/pending)" )"
     dmesg | grep 'dts_route:' | tail -8
+    ;;
+boot)
+    case "${2:-}" in
+    install)
+        [ -d $WB/init.d ] || die "$WB/init.d missing (Homebrew Channel)"
+        [ -f $LGD/disabled ] && [ ! -f $HOOK35 ] || die "run prep first (lg-hdmi-dts boot off, 35-earc-early aside)"
+        systemctl is-active -q lg-hdmi-dts.service && die "lg-hdmi-dts.service is running: run prep"
+        for f in dts_route.ko tv/patches_only.py tv/dts_route_boot.sh tv/dts_route_tv.sh tv/earc_early.sh; do
+            [ -f $DR/$f ] || die "missing $DR/$f"
+        done
+        [ "$(cd $DR && pwd)" = "$BD" ] || { mkdir -p $BD/tv $BD/state; cp $DR/dts_route.ko $BD/; cp $DR/tv/patches_only.py $DR/tv/dts_route_boot.sh $DR/tv/dts_route_tv.sh $DR/tv/earc_early.sh $BD/tv/; }
+        rm -f $BD/disabled $BD/state/pending; echo 0 > $BD/state/fails
+        printf '#!/bin/sh\n# dts_route boot start (dts_route_tv.sh boot install); kill switch: %s/disabled\n[ -f %s/disabled ] || setsid nohup sh %s/tv/dts_route_boot.sh >/dev/null 2>&1 </dev/null &\nexit 0\n' "$BD" "$BD" "$BD" > $HOOK36
+        chmod 0755 $HOOK36; sync
+        say "installed: $HOOK36 -> $BD/tv/dts_route_boot.sh; module sha256 $(sha256sum $BD/dts_route.ko | cut -c1-16)"
+        say "it runs at the next boot (reboot); log $BD/boot.log; from now on: sh $BD/tv/dts_route_tv.sh ..."
+        ;;
+    on)  [ -f $HOOK36 ] || die "not installed (boot install)"; rm -f $BD/disabled $BD/state/pending; echo 0 > $BD/state/fails; sync; say "boot start allowed (next boot)" ;;
+    off) [ -d $BD ] && { echo "off by hand $(date '+%F %T')" > $BD/disabled; sync; }; say "boot start off from the next boot (this boot unchanged: use off / undo)" ;;
+    status)
+        say "hook $( [ -f $HOOK36 ] && echo present || echo absent ); $( [ -f $BD/disabled ] && echo "disabled: $(cat $BD/disabled)" || echo allowed ); failed boots $(cat $BD/state/fails 2>/dev/null || echo 0); pending $(cat $BD/state/pending 2>/dev/null || echo -)"
+        tail -12 $BD/boot.log 2>/dev/null ;;
+    remove) rm -f $HOOK36; rm -rf $BD; sync; say "boot hook and $BD removed; the running module stays until reboot (undo for the whole setup)" ;;
+    *) die "boot install|on|off|status|remove" ;;
+    esac
     ;;
 undo)
     [ -d $P ] && { echo 0 > $P/enabled; echo 0 > $P/hold; }
@@ -102,8 +135,10 @@ undo)
     rm -f $UNIT_PATH; systemctl daemon-reload
     [ -f $OFF35 ] && mv $OFF35 $HOOK35 && say "35-earc-early hook back"
     rm -f $LGD/disabled
+    [ -f $HOOK36 ] && { rm -f $HOOK36; say "boot hook 36-dts-route removed ($BD kept, inert without the hook)"; }
+    sync
     say "undone. Reboot now: dts_route.ko stays loaded (inert) until then; the boot brings back lg-hdmi-dts (and any earc_early hook)"
     ;;
 *)
-    sed -n '3,20p' "$0"; exit 2 ;;
+    sed -n '3,24p' "$0"; exit 2 ;;
 esac

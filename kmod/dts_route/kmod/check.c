@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Offline check of dts_route's sites against the C1 03.53.45 captures (host program).
  *   check KALLSYMS DUMP DUMP_BASE_HEX [NAME...]
- * KALLSYMS = live /proc/kallsyms capture; DUMP = raw kernel text from DUMP_BASE (aud_a60000.bin).
+ * KALLSYMS = live /proc/kallsyms capture; DUMP = raw kernel text from DUMP_BASE (aud_a60000.bin). A NAME given as
+ * "dump:PATH:BASE_HEX" adds another raw text dump (rx_7c0000.bin, the HDMI receiver driver).
  * For every DR_FUNCTIONS row: the name is in kallsyms exactly once, its size up to the next kernel
  * symbol equals the row's instruction count, and, if it lies in the dump, its shape equals the
  * row's (else "not in dump": the row's shape is earc_route's C1 measurement, checked on the TV
@@ -22,6 +23,31 @@ struct earc_code { u64 address; const u32 *words; u32 count; };
 
 static struct sym { u64 a; char n[128]; int module; } *syms;
 static size_t nsyms;
+static struct region { u8 *data; long size; u64 base; } regions[4];
+static int nregions;
+
+static int add_region(const char *path, const char *base)
+{
+    FILE *f = fopen(path, "rb");
+    struct region *r = &regions[nregions];
+    if (!f || nregions == 4) { perror(path); return -1; }
+    fseek(f, 0, SEEK_END); r->size = ftell(f); fseek(f, 0, SEEK_SET);
+    r->data = malloc(r->size);
+    if (fread(r->data, 1, r->size, f) != (size_t)r->size) { perror("read"); return -1; }
+    fclose(f);
+    r->base = strtoull(base, 0, 16);
+    nregions++;
+    return 0;
+}
+
+/* the dump bytes of [a, end), or 0 if no dump holds all of it */
+static const u8 *in_dump(u64 a, u64 end)
+{
+    int i;
+    for (i = 0; i < nregions; i++)
+        if (a >= regions[i].base && end <= regions[i].base + (u64)regions[i].size) return regions[i].data + (a - regions[i].base);
+    return 0;
+}
 
 static size_t lookup(const char *name, u64 *addr)
 {
@@ -44,9 +70,6 @@ int main(int argc, char **argv)
 {
     FILE *f;
     char line[512];
-    u8 *dump;
-    long dsize;
-    u64 base;
     int i, fail = 0;
     u64 fa[EF_COUNT];
 
@@ -59,12 +82,15 @@ int main(int argc, char **argv)
         syms[nsyms].a = a; strcpy(syms[nsyms].n, n); syms[nsyms].module = strchr(line, '[') != 0; nsyms++;
     }
     fclose(f);
-    if (!(f = fopen(argv[2], "rb"))) { perror(argv[2]); return 2; }
-    fseek(f, 0, SEEK_END); dsize = ftell(f); fseek(f, 0, SEEK_SET);
-    dump = malloc(dsize);
-    if (fread(dump, 1, dsize, f) != (size_t)dsize) { perror("read"); return 2; }
-    fclose(f);
-    base = strtoull(argv[3], 0, 16);
+    if (add_region(argv[2], argv[3])) return 2;
+    for (i = 4; i < argc; i++)
+        if (!strncmp(argv[i], "dump:", 5)) {
+            char path[400], *colon;
+            snprintf(path, sizeof path, "%s", argv[i] + 5);
+            if (!(colon = strrchr(path, ':'))) { fprintf(stderr, "bad %s\n", argv[i]); return 2; }
+            *colon = 0;
+            if (add_region(path, colon + 1)) return 2;
+        }
 
     printf("functions (name, address, instructions, shape):\n");
     for (i = 0; i < EF_COUNT; i++) {
@@ -81,8 +107,8 @@ int main(int argc, char **argv)
             fail = 1;
             continue;
         }
-        if (a >= base && end <= base + (u64)dsize) {
-            struct earc_code c = {a, (const u32 *)(dump + (a - base)), count};
+        if (in_dump(a, end)) {
+            struct earc_code c = {a, (const u32 *)in_dump(a, end), count};
             struct earc_scan s;
             earc_scan(&c, 0, 0, &s);
             printf("  %s %-40s %llx %4u 0x%08x%s\n", s.shape == dr_functions[i].shape ? "ok  " : "FAIL",
@@ -104,8 +130,8 @@ int main(int argc, char **argv)
             fail = 1;
             continue;
         }
-        if (site < base || site + 4 > base + (u64)dsize) { printf("  FAIL %s site %llx not in dump\n", h->tag, site); fail = 1; continue; }
-        memcpy(&w, dump + (site - base), 4);
+        if (!in_dump(site, site + 4)) { printf("  FAIL %s site %llx not in dump\n", h->tag, site); fail = 1; continue; }
+        memcpy(&w, in_dump(site, site + 4), 4);
         printf("  %s %s %s+0x%x = %llx word %08x (want %08x)\n", w == h->word ? "ok  " : "FAIL", h->tag,
                dr_functions[h->function].name, h->offset, site, w, h->word);
         if (w != h->word) fail = 1;
@@ -119,6 +145,7 @@ int main(int argc, char **argv)
         char k[160];
         u64 a = 0, ka = 0;
         size_t n, kn = 1;
+        if (!strncmp(name, "dump:", 5)) continue;
         if (ksym) name += 8;
         n = lookup(name, &a);
         if (ksym) { snprintf(k, sizeof k, "__ksymtab_%s", name); kn = lookup(k, &ka); }

@@ -8,7 +8,9 @@
 # Output: $OUT (default ../build): dts_route.ko and verify.txt.
 # Captures (LG's files, never in this repository): $LGDTS (default ~/.cache/lg-c1-dts) with
 # kdump/kallsyms.txt (live /proc/kallsyms), kdump/aud_a60000.bin (kernel text from
-# 0xffffffc000a60000) and stockko/btmtk_usb.ko (a stock module of this kernel).
+# 0xffffffc000a60000), kdump/rx_7c0000.bin (kernel text 0xffffffc0007c0000..0xffffffc000812000, the HDMI
+# receiver driver, for F1 / F2: `dd if=/dev/mem bs=4096 skip=1984 count=82` on the TV) and
+# stockko/btmtk_usb.ko (a stock module of this kernel).
 # verify.txt is the check report, including the disassembly of the arming code and the BRK handler.
 set -eu
 cd "$(dirname "$0")"
@@ -25,8 +27,8 @@ $CC --target=aarch64-linux-gnu -c -O2 -Wall -Wextra -Werror -ffreestanding -fno-
 shasum -a 256 "$KO"
 [ "${1:-}" = "--no-check" ] && exit 0
 
-KS=$LGDTS/kdump/kallsyms.txt DUMP=$LGDTS/kdump/aud_a60000.bin STOCK=$LGDTS/stockko/btmtk_usb.ko
-for f in "$KS" "$DUMP" "$STOCK"; do [ -f "$f" ] || { echo "missing $f (set LGDTS)"; exit 2; }; done
+KS=$LGDTS/kdump/kallsyms.txt DUMP=$LGDTS/kdump/aud_a60000.bin RX=$LGDTS/kdump/rx_7c0000.bin STOCK=$LGDTS/stockko/btmtk_usb.ko
+for f in "$KS" "$DUMP" "$RX" "$STOCK"; do [ -f "$f" ] || { echo "missing $f (set LGDTS)"; exit 2; }; done
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 fail=0
 {
@@ -60,14 +62,14 @@ echo; echo "== 4. imports (undefined symbols) and every kernel name the module u
 nm -u "$KO" | awk '{ print $NF }' | sort > "$TMP/imports"
 sed 's/^/  import: /' "$TMP/imports"
 cc -std=c99 -O2 -Wall -Wextra -Werror -o "$TMP/check" check.c
-"$TMP/check" "$KS" "$DUMP" ffffffc000a60000 $(sed 's/^/ksymtab:/' "$TMP/imports") | sed 's/^/  /'
-"$TMP/check" "$KS" "$DUMP" ffffffc000a60000 $(sed 's/^/ksymtab:/' "$TMP/imports") > /dev/null || fail=1
+"$TMP/check" "$KS" "$DUMP" ffffffc000a60000 "dump:$RX:ffffffc0007c0000" $(sed 's/^/ksymtab:/' "$TMP/imports") | sed 's/^/  /'
+"$TMP/check" "$KS" "$DUMP" ffffffc000a60000 "dump:$RX:ffffffc0007c0000" $(sed 's/^/ksymtab:/' "$TMP/imports") > /dev/null || fail=1
 echo "  kallsyms_lookup_name targets = the DR_FUNCTIONS rows + DR_EXTRA_LOOKUPS above, plus earc_hold_state"
 echo "  (earc_hold's symbol; must be absent: its presence refuses the load)"
 grep -qE ' earc_hold_state$' "$KS" && { echo "  FAIL: earc_hold_state in the capture"; fail=1; } || echo "  ok: earc_hold_state absent from the capture"
 
 echo; echo "== 5. disassembly: BRK handler, hook dispatch, arming (dr_init and helpers), resume slots"
-for fn in dr_break dr_apply dr_translate dr_init dr_verify dr_fill_slots dr_patch_sites dr_patch dr_sites_hold; do
+for fn in dr_break dr_apply dr_translate dr_fp dr_init dr_verify dr_fill_slots dr_patch_sites dr_patch dr_sites_hold; do
   if objdump -d --no-show-raw-insn --disassemble-symbols=$fn "$KO" > "$TMP/d" 2>/dev/null && grep -q "<$fn>:" "$TMP/d"; then
     sed -n "/<$fn>:/,\$p" "$TMP/d"
   else
